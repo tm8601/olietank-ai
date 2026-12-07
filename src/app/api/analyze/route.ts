@@ -33,6 +33,46 @@ import {
   saveUploadedFileToDisk,
   upsertSellerCase,
 } from "@/lib/case-store";
+import {
+  callLocalMacMiniLlm,
+  hasLocalMacMiniLlm,
+  renderPdfPagesToJpegBase64,
+} from "@/lib/local-llm";
+
+const LOCAL_ANALYZE_JSON_SCHEMA = {
+  type: "object",
+  properties: {
+    documentChecks: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          fileName: { type: "string" },
+          fileType: { type: "string", enum: ["document", "photo", "floorplan"] },
+          status: { type: "string", enum: ["ok", "opmaerksomhed", "afvigelse"] },
+          kategori: { type: "string" },
+          fundOverskrift: { type: "string" },
+          fundDetaljer: { type: "array", items: { type: "string" } },
+          afsnit11Forslag: { type: ["string", "null"] },
+        },
+        required: ["fileName", "fileType", "status", "kategori", "fundOverskrift", "fundDetaljer", "afsnit11Forslag"],
+      },
+    },
+    floorplanDetected: {
+      type: "object",
+      properties: {
+        isFloorplan: { type: "boolean" },
+        sourceFileName: { type: ["string", "null"] },
+        indvendigLaengdeM: { type: "number" },
+        indvendigBreddeM: { type: "number" },
+        antalIndervaegge: { type: "number" },
+      },
+      required: ["isFloorplan", "sourceFileName", "indvendigLaengdeM", "indvendigBreddeM", "antalIndervaegge"],
+    },
+    markdownSummary: { type: "string" },
+  },
+  required: ["documentChecks", "floorplanDetected", "markdownSummary"],
+};
 
 const BOLIGHANDEL_ANALYSIS_SYSTEM_PROMPT = `
 Du er en dansk juridisk og teknisk ejendomsmægler-revisor (Cand.jur. & Bygningskonstruktør) samt Olietank-Vagthund.
@@ -564,8 +604,10 @@ export async function POST(request: Request) {
       });
     }
 
-    // 4. 100 % gratis lokal dokumentgenkendelse & fil-omdøbning som standard (0,00 kr. i API-kald)
-    const usePaidAi = String(formData.get("usePaidAi") || "false") === "true";
+    // 4. Hvis der ikke er uploadet filer (rent adresseopslag), eller hverken lokal AI eller betalt AI ønskes -> hurtig 0-kr. deterministisk rapport
+    const forceSkipAi = String(formData.get("usePaidAi") || "") === "0";
+    const usePaidAiFlag = String(formData.get("usePaidAi") || "false") === "true";
+    const hasLocal = hasLocalMacMiniLlm();
 
     let finalChecks = buildDeterministicChecksForFiles(
       renamedDocMetas,
@@ -575,7 +617,7 @@ export async function POST(request: Request) {
       floorplanCheck
     );
 
-    if (!usePaidAi) {
+    if (fileParts.length === 0 || forceSkipAi || (!hasLocal && !usePaidAiFlag)) {
       const report = buildDeterministic7StepReport(
         profile,
         fileNames,
@@ -607,58 +649,6 @@ export async function POST(request: Request) {
       });
     }
 
-    const estimatedCost = Math.max(COST_PER_DOC_ANALYSIS_DKK, Math.max(1, fileParts.length) * 0.05);
-    const budgetCheck = checkAndReserveAiBudget({
-      tenantId: "vejle-maegleren",
-      caseKey: profile.adresse,
-      estimatedCostDkk: estimatedCost,
-    });
-
-    if (!budgetCheck.allowed || !process.env.GEMINI_API_KEY || fileParts.length === 0) {
-      releaseInFlightLock(profile.adresse);
-      const report = buildDeterministic7StepReport(
-        profile,
-        fileNames,
-        parsedTingbog,
-        finalChecks,
-        floorplanCheck
-      );
-      setCachedAiAnalysis(
-        sha256Key,
-        JSON.stringify({
-          markdownReport: report,
-          documentChecks: finalChecks,
-          floorplanCheck,
-        }),
-        profile.adresse
-      );
-      const updatedCase = upsertSellerCase({
-        id: resolvedCaseId,
-        agentEmail,
-        agentName,
-        address: profile.adresse,
-        profile,
-        uploadedDocMeta: newDocMetas,
-        documentChecks: finalChecks,
-        floorplanCheck,
-        resolvedReminderIds: Array.from(resolvedReminders),
-        analysisReport: report,
-      });
-      return NextResponse.json({
-        analysis: report,
-        deterministicFallback: true,
-        parsedTingbog,
-        documentChecks: updatedCase.documentChecks,
-        floorplanCheck: updatedCase.floorplanCheck,
-        profile,
-        sellerCase: updatedCase,
-        budget: budgetCheck.state,
-      });
-    }
-
-    // 5. Kald Gemini 2.5 Flash med hård 18-sekunders timeout og 0 retries (Zero-Limbo!)
-    const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-
     const registerContextPrompt = `
 VERIFICEREDE REGISTERDATA FOR ${profile.adresse.toUpperCase()} (KUN HÅRDE FAKTA - GÆT ALDRIG):
 - BBR Hovedbygning: Opført ${profile.bbr.opfoerelsesaar ?? "ukendt"}, Boligareal ${profile.bbr.boligarealM2 || "ukendt"} m², Bebygget areal hovedhus ${profile.bbr.bebyggetArealHovedbygningM2 || "ukendt"} m², Tag: ${profile.bbr.tagmaterialeTekst}, Ydervæg: ${profile.bbr.ydervaegTekst}, Varme: ${profile.bbr.varmeinstallationTekst}, Etager: ${profile.bbr.antalEtager}
@@ -673,38 +663,132 @@ Uploadede filer til aktiv kontrol (${fileNames.join(", ")}).
 Analysér hver enkelt fil/foto/plantegning op imod BBR, Byggesag og Tingbog, og returnér JSON med documentChecks, floorplanDetected og markdownSummary:
 `;
 
-    const parts: any[] = [{ text: registerContextPrompt }, ...fileParts];
+    // 5A. PRIMÆR (100 % Lokal Mac Mini gemma4:12b som udgangspunkt — 0,00 kr. og 100 % GDPR-lokalt)
+    let rawAiText: string | null = null;
+    let usedEngine: "local" | "gemini" = "local";
+    let finalBudget = getTenantBudgetState("vejle-maegleren");
 
-    const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 18000));
-    const aiPromise = ai.models
-      .generateContent({
-        model: LOCKED_FLASH_MODEL,
-        contents: [{ role: "user", parts }],
-        config: {
-          systemInstruction: BOLIGHANDEL_ANALYSIS_SYSTEM_PROMPT,
-          temperature: 0.0,
-          maxOutputTokens: 4096,
-          responseMimeType: "application/json",
-          thinkingConfig: { thinkingBudget: 256 },
-        },
-      })
-      .catch((err) => {
-        console.warn("Gemini API fallback triggered:", err?.message);
-        return null;
+    if (hasLocal) {
+      try {
+        const localTexts: string[] = [registerContextPrompt];
+        const localImages: string[] = [];
+        for (const p of fileParts) {
+          if ("text" in p) {
+            localTexts.push(p.text);
+          } else if (p.inlineData.mimeType.startsWith("image/")) {
+            if (localImages.length < 4) {
+              localImages.push(p.inlineData.data);
+            }
+          } else if (p.inlineData.mimeType === "application/pdf" && localImages.length < 4) {
+            const pdfPages = await renderPdfPagesToJpegBase64(
+              Buffer.from(p.inlineData.data, "base64"),
+              Math.min(2, 4 - localImages.length)
+            );
+            localImages.push(...pdfPages);
+          }
+        }
+        rawAiText = await callLocalMacMiniLlm({
+          systemPrompt: BOLIGHANDEL_ANALYSIS_SYSTEM_PROMPT,
+          userPrompt: localTexts.join("\n\n").slice(0, 26000),
+          imagesBase64: localImages.slice(0, 4),
+          jsonSchema: LOCAL_ANALYZE_JSON_SCHEMA,
+          maxTokens: 2800,
+          temperature: 0.05,
+          timeoutMs: 45000,
+        });
+        usedEngine = "local";
+      } catch (localErr: any) {
+        console.warn("[Analyze] Lokal Mac Mini AI fejlede — falder tilbage til Google Gemini Flash:", localErr?.message || localErr);
+        rawAiText = null;
+      }
+    }
+
+    // 5B. FALLBACK: Google Gemini 2.5 Flash (kun hvis lokal Mac Mini AI fejlede eller ikke er konfigureret)
+    if (!rawAiText) {
+      const estimatedCost = Math.max(COST_PER_DOC_ANALYSIS_DKK, Math.max(1, fileParts.length) * 0.05);
+      const budgetCheck = checkAndReserveAiBudget({
+        tenantId: "vejle-maegleren",
+        caseKey: profile.adresse,
+        estimatedCostDkk: estimatedCost,
       });
 
-    const aiResponse = await Promise.race([aiPromise, timeoutPromise]);
-    const finalBudget = finalizeAiCallUsage({
-      tenantId: "vejle-maegleren",
-      caseKey: profile.adresse,
-      reservedDkk: budgetCheck.reservedDkk,
-      usageMetadata: aiResponse?.usageMetadata,
-    });
+      if (!budgetCheck.allowed || !process.env.GEMINI_API_KEY) {
+        releaseInFlightLock(profile.adresse);
+        const report = buildDeterministic7StepReport(
+          profile,
+          fileNames,
+          parsedTingbog,
+          finalChecks,
+          floorplanCheck
+        );
+        setCachedAiAnalysis(
+          sha256Key,
+          JSON.stringify({
+            markdownReport: report,
+            documentChecks: finalChecks,
+            floorplanCheck,
+          }),
+          profile.adresse
+        );
+        const updatedCase = upsertSellerCase({
+          id: resolvedCaseId,
+          agentEmail,
+          agentName,
+          address: profile.adresse,
+          profile,
+          uploadedDocMeta: renamedDocMetas,
+          documentChecks: finalChecks,
+          floorplanCheck,
+          resolvedReminderIds: Array.from(resolvedReminders),
+          analysisReport: report,
+        });
+        return NextResponse.json({
+          analysis: report,
+          deterministicFallback: true,
+          parsedTingbog,
+          documentChecks: updatedCase.documentChecks,
+          floorplanCheck: updatedCase.floorplanCheck,
+          profile,
+          sellerCase: updatedCase,
+          budget: budgetCheck.state,
+        });
+      }
+
+      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+      const parts: any[] = [{ text: registerContextPrompt }, ...fileParts];
+      const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 18000));
+      const aiPromise = ai.models
+        .generateContent({
+          model: LOCKED_FLASH_MODEL,
+          contents: [{ role: "user", parts }],
+          config: {
+            systemInstruction: BOLIGHANDEL_ANALYSIS_SYSTEM_PROMPT,
+            temperature: 0.0,
+            maxOutputTokens: 4096,
+            responseMimeType: "application/json",
+            thinkingConfig: { thinkingBudget: 256 },
+          },
+        })
+        .catch((err) => {
+          console.warn("Gemini API fallback triggered:", err?.message);
+          return null;
+        });
+
+      const aiResponse = await Promise.race([aiPromise, timeoutPromise]);
+      finalBudget = finalizeAiCallUsage({
+        tenantId: "vejle-maegleren",
+        caseKey: profile.adresse,
+        reservedDkk: budgetCheck.reservedDkk,
+        usageMetadata: aiResponse?.usageMetadata,
+      });
+      rawAiText = aiResponse?.text ?? null;
+      usedEngine = "gemini";
+    }
 
     let aiSummaryMarkdown = "";
-    if (aiResponse && aiResponse.text) {
+    if (rawAiText) {
       try {
-        const cleanJsonText = aiResponse.text
+        const cleanJsonText = rawAiText
           .replace(/^```(?:json)?\s*/i, "")
           .replace(/\s*```$/i, "")
           .trim();
@@ -799,15 +883,15 @@ Analysér hver enkelt fil/foto/plantegning op imod BBR, Byggesag og Tingbog, og 
           aiSummaryMarkdown = parsedJson.markdownSummary;
         }
       } catch {
-        if (!aiResponse.text.trim().startsWith("{")) {
-          aiSummaryMarkdown = aiResponse.text;
+        if (rawAiText && !rawAiText.trim().startsWith("{")) {
+          aiSummaryMarkdown = rawAiText;
         }
       }
     }
 
     const finalReport =
       buildDeterministic7StepReport(profile, fileNames, parsedTingbog, finalChecks, floorplanCheck) +
-      (aiSummaryMarkdown ? `\n\n---\n\n### Supplerende AI-Revision\n${aiSummaryMarkdown}` : "");
+      (aiSummaryMarkdown ? `\n\n---\n\n### Supplerende AI-Revision (${usedEngine === "local" ? "Lokal Mac Mini AI" : "Gemini Flash Fallback"})\n${aiSummaryMarkdown}` : "");
 
     setCachedAiAnalysis(
       sha256Key,
@@ -861,6 +945,7 @@ Analysér hver enkelt fil/foto/plantegning op imod BBR, Byggesag og Tingbog, og 
 
     return NextResponse.json({
       analysis: finalReport,
+      aiEngine: usedEngine,
       parsedTingbog,
       documentChecks: updatedCase.documentChecks,
       floorplanCheck: updatedCase.floorplanCheck,

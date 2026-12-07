@@ -20,7 +20,8 @@ ENV NEXT_TELEMETRY_DISABLED=1
 ENV PORT=3011
 ENV HOSTNAME="0.0.0.0"
 
-RUN addgroup --system --gid 1001 nodejs && \
+RUN apk add --no-cache poppler-utils && \
+    addgroup --system --gid 1001 nodejs && \
     adduser --system --uid 1001 nextjs && \
     mkdir -p /app/data/maegler-ai-data /tmp/maegler-ai-data && \
     chown -R nextjs:nodejs /app/data /tmp/maegler-ai-data

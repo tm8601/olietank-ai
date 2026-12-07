@@ -4,6 +4,7 @@ import {
   checkAndReserveAiBudget,
   COST_PER_ASSISTANT_TURN_DKK,
   finalizeAiCallUsage,
+  getTenantBudgetState,
   LOCKED_FLASH_MODEL,
   releaseInFlightLock,
 } from "@/lib/ai-cost-guard";
@@ -24,6 +25,34 @@ import {
   type CaseUploadedDocMeta,
 } from "@/lib/case-store";
 import { fetchFullPropertyProfile, PropertyFullProfile, RenovationLevelKey } from "@/lib/property-aggregator";
+import {
+  callLocalMacMiniLlm,
+  hasLocalMacMiniLlm,
+  renderPdfPagesToJpegBase64,
+} from "@/lib/local-llm";
+
+const LOCAL_ASSISTANT_JSON_SCHEMA = {
+  type: "object",
+  properties: {
+    replyText: { type: "string" },
+    resolveFlagIds: { type: "array", items: { type: "string" } },
+    resolveReminderIds: { type: "array", items: { type: "string" } },
+    addAfsnit11Clause: { type: ["string", "null"] },
+    setRenovationLevel: {
+      type: ["string", "null"],
+      enum: ["gennemrenoveret", "mellemrenoveret", "ikke_renoveret", null],
+    },
+    actionsSummary: { type: "array", items: { type: "string" } },
+  },
+  required: [
+    "replyText",
+    "resolveFlagIds",
+    "resolveReminderIds",
+    "addAfsnit11Clause",
+    "setRenovationLevel",
+    "actionsSummary",
+  ],
+};
 
 const ASSISTANT_SYSTEM_PROMPT = `
 Du er Vejle Mæglerens intelligente Sags-AI og Olietank-Vagthund (juridisk og byggeteknisk dokumentkontrol-assistent).
@@ -433,62 +462,50 @@ export async function POST(request: Request) {
       },
     ];
 
-    // Tjek AI budget (Zero-Limbo)
-    const budgetCheck = checkAndReserveAiBudget({
-      tenantId: "vejle-maegleren",
-      caseKey: profile.adresse,
-      estimatedCostDkk: COST_PER_ASSISTANT_TURN_DKK + files.length * 0.04,
+    const activeFlagsForPrompt = profile.roedeFlag.map((f) => ({
+      id: f.id,
+      register: f.register,
+      title: f.title,
+      resolved: resolvedFlags.has(f.id),
+    }));
+    const missingBefore = computeMissingRemindersForCase({
+      ...currentCase,
+      uploadedDocMeta: nextDocMetas,
+      resolvedReminderIds: Array.from(resolvedReminders),
+      profileSnapshot: profile,
     });
 
-    let aiReplyText = "";
-    let finalBudget = budgetCheck.state;
+    const firstFloorM2 =
+      profile.bbr.udnyttetTagetageM2 > 0
+        ? profile.bbr.udnyttetTagetageM2
+        : profile.bbr.antalEtager > 1 && profile.bbr.boligarealM2 > profile.bbr.bebyggetArealHovedbygningM2
+        ? Math.max(
+            0,
+            profile.bbr.boligarealM2 -
+              profile.bbr.bebyggetArealHovedbygningM2 -
+              profile.bbr.lovligBeboelseKaelderM2
+          )
+        : 0;
 
-    if (budgetCheck.allowed && process.env.GEMINI_API_KEY) {
-      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-      const activeFlagsForPrompt = profile.roedeFlag.map((f) => ({
-        id: f.id,
-        register: f.register,
-        title: f.title,
-        resolved: resolvedFlags.has(f.id),
-      }));
-      const missingBefore = computeMissingRemindersForCase({
-        ...currentCase,
-        uploadedDocMeta: nextDocMetas,
-        resolvedReminderIds: Array.from(resolvedReminders),
-        profileSnapshot: profile,
-      });
-
-      const firstFloorM2 =
-        profile.bbr.udnyttetTagetageM2 > 0
-          ? profile.bbr.udnyttetTagetageM2
-          : profile.bbr.antalEtager > 1 && profile.bbr.boligarealM2 > profile.bbr.bebyggetArealHovedbygningM2
-          ? Math.max(
-              0,
-              profile.bbr.boligarealM2 -
-                profile.bbr.bebyggetArealHovedbygningM2 -
-                profile.bbr.lovligBeboelseKaelderM2
-            )
-          : 0;
-
-      const promptText = `
+    const promptText = `
 SAG: ${profile.adresse} (BFE ${profile.bbr.bfeNummer}, Matr. ${profile.matrikel.matrikelnummer})
 NUVÆRENDE FAKTA: Boligareal ${profile.bbr.boligarealM2} m² (${profile.bbr.antalEtager} plan), Bebygget (Hus / Total): ${profile.bbr.bebyggetArealHovedbygningM2} / ${profile.bbr.samletBebyggetArealM2} m², 1. sal / udnyttet tagetage: ${firstFloorM2} m², Grund ${profile.matrikel.registreretArealM2} m², Opført ${profile.bbr.opfoerelsesaar}, Tag: ${profile.bbr.tagmaterialeTekst}, Varme: ${profile.bbr.varmeinstallationTekst} (${profile.bbr.opvarmningsmiddelTekst}).
 BBR_TEKNISKANLÆG (OLIETANKE): ${JSON.stringify(profile.bbr.tekniskeAnlaeg)}
 UPLOADEDE FILER OG FOTOS PÅ SAGEN: ${JSON.stringify(
-        nextDocMetas.map((d) => ({
-          name: d.name,
-          type: d.type,
-          detectedCategory: d.detectedCategory,
-        }))
-      )}
+      nextDocMetas.map((d) => ({
+        name: d.name,
+        type: d.type,
+        detectedCategory: d.detectedCategory,
+      }))
+    )}
 DOKUMENT- OG BILLEDKONTROL FUND: ${JSON.stringify(
-        nextDocumentChecks.slice(0, 12).map((c) => ({
-          fileName: c.fileName,
-          kategori: c.kategori,
-          status: c.status,
-          fundOverskrift: c.fundOverskrift,
-        }))
-      )}
+      nextDocumentChecks.slice(0, 12).map((c) => ({
+        fileName: c.fileName,
+        kategori: c.kategori,
+        status: c.status,
+        fundOverskrift: c.fundOverskrift,
+      }))
+    )}
 AKTIVE OBSERVANDA PÅ SAGEN: ${JSON.stringify(activeFlagsForPrompt)}
 MANGLENDE DOKUMENTER PÅ SAGEN: ${JSON.stringify(missingBefore.map((m) => ({ id: m.id, titel: m.titel })))}
 EKSISTERENDE AFSNIT 11 KLAUSULER: ${JSON.stringify(clauses)}
@@ -497,83 +514,142 @@ MÆGLERENS INPUT: "${agentMsgText}"
 ${uploadedNames.length > 0 ? `NYE VEDHÆFTEDE BILAG: ${uploadedNames.join(", ")}` : ""}
 `;
 
-      const parts: any[] = [{ text: promptText }, ...fileParts];
-      const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 15000));
-      const aiPromise = ai.models
-        .generateContent({
-          model: LOCKED_FLASH_MODEL,
-          contents: [{ role: "user", parts }],
-          config: {
-            systemInstruction: ASSISTANT_SYSTEM_PROMPT,
-            temperature: 0.0,
-            maxOutputTokens: 900,
-            thinkingConfig: { thinkingBudget: 512 },
-            responseMimeType: "application/json",
-          },
-        })
-        .catch(() => null);
+    let aiReplyText = "";
+    let rawAssistantJsonText: string | null = null;
+    let finalBudget = getTenantBudgetState("vejle-maegleren");
 
-      const aiRes = await Promise.race([aiPromise, timeoutPromise]);
-      finalBudget = finalizeAiCallUsage({
+    // 1. PRIMÆR: 100 % Lokal Mac Mini AI (gemma4:12b — 0,00 kr. og nul data sendt ud af huset)
+    if (hasLocalMacMiniLlm()) {
+      try {
+        const localTexts: string[] = [promptText];
+        const localImages: string[] = [];
+        for (const p of fileParts) {
+          if ("text" in p) {
+            localTexts.push(p.text);
+          } else if (p.inlineData.mimeType.startsWith("image/")) {
+            if (localImages.length < 4) {
+              localImages.push(p.inlineData.data);
+            }
+          } else if (p.inlineData.mimeType === "application/pdf" && localImages.length < 4) {
+            const pdfBuf = Buffer.from(p.inlineData.data, "base64");
+            const extracted = extractPrintableTextFromBuffer(pdfBuf);
+            if (extracted.length >= 150) {
+              localTexts.push(`--- PDF-BILAG ---\n${extracted.slice(0, 14000)}`);
+            } else {
+              const imgs = await renderPdfPagesToJpegBase64(pdfBuf, Math.min(2, 4 - localImages.length));
+              localImages.push(...imgs);
+            }
+          }
+        }
+        rawAssistantJsonText = await callLocalMacMiniLlm({
+          systemPrompt: ASSISTANT_SYSTEM_PROMPT,
+          userPrompt: localTexts.join("\n\n").slice(0, 22000),
+          imagesBase64: localImages.slice(0, 4),
+          jsonSchema: LOCAL_ASSISTANT_JSON_SCHEMA,
+          maxTokens: 900,
+          temperature: 0.1,
+          timeoutMs: 32000,
+        });
+      } catch (localErr: any) {
+        console.warn("[CaseAssistant] Lokal Mac Mini AI fejlede — falder tilbage til Google Gemini Flash:", localErr?.message || localErr);
+        rawAssistantJsonText = null;
+      }
+    }
+
+    // 2. FALLBACK: Google Gemini 2.5 Flash (kun hvis lokal Mac Mini AI fejlede eller ikke er sat op)
+    if (!rawAssistantJsonText) {
+      const budgetCheck = checkAndReserveAiBudget({
         tenantId: "vejle-maegleren",
         caseKey: profile.adresse,
-        reservedDkk: budgetCheck.reservedDkk,
-        usageMetadata: aiRes?.usageMetadata,
+        estimatedCostDkk: COST_PER_ASSISTANT_TURN_DKK + files.length * 0.04,
       });
+      finalBudget = budgetCheck.state;
 
-      if (aiRes?.text) {
-        try {
-          const parsed = JSON.parse(aiRes.text);
-          if (typeof parsed.replyText === "string" && parsed.replyText.trim()) {
-            aiReplyText = parsed.replyText.trim();
-          }
-          if (Array.isArray(parsed.resolveFlagIds)) {
-            for (const fid of parsed.resolveFlagIds) {
-              if (typeof fid === "string" && profile.roedeFlag.some((f) => f.id === fid)) {
-                resolvedFlags.add(fid);
-              }
-            }
-          }
-          const validReminderIds = new Set([
-            "rem-tingbogsattest",
-            "rem-byggesag",
-            "rem-tilstand-el-energi",
-            ...profile.paamindelseDokumenter.map((d) => d.id),
-          ]);
-          if (Array.isArray(parsed.resolveReminderIds)) {
-            for (const rid of parsed.resolveReminderIds) {
-              if (typeof rid === "string" && validReminderIds.has(rid)) {
-                resolvedReminders.add(rid);
-              }
-            }
-          }
-          if (typeof parsed.addAfsnit11Clause === "string" && parsed.addAfsnit11Clause.trim().length > 10) {
-            const newCl = parsed.addAfsnit11Clause.trim();
-            if (!clauses.includes(newCl)) {
-              clauses.unshift(newCl);
-              actionsTaken.push("Opdaterede Afsnit 11-klausul");
-            }
-          }
-          if (
-            parsed.setRenovationLevel === "gennemrenoveret" ||
-            parsed.setRenovationLevel === "mellemrenoveret" ||
-            parsed.setRenovationLevel === "ikke_renoveret"
-          ) {
-            nextRenovationLevel = parsed.setRenovationLevel;
-          }
-          if (Array.isArray(parsed.actionsSummary)) {
-            for (const act of parsed.actionsSummary) {
-              if (typeof act === "string" && !actionsTaken.includes(act)) {
-                actionsTaken.push(act);
-              }
-            }
-          }
-        } catch {
-          aiReplyText = aiRes.text.slice(0, 600);
-        }
+      if (budgetCheck.allowed && process.env.GEMINI_API_KEY) {
+        const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+        const parts: any[] = [{ text: promptText }, ...fileParts];
+        const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 15000));
+        const aiPromise = ai.models
+          .generateContent({
+            model: LOCKED_FLASH_MODEL,
+            contents: [{ role: "user", parts }],
+            config: {
+              systemInstruction: ASSISTANT_SYSTEM_PROMPT,
+              temperature: 0.0,
+              maxOutputTokens: 900,
+              thinkingConfig: { thinkingBudget: 512 },
+              responseMimeType: "application/json",
+            },
+          })
+          .catch(() => null);
+
+        const aiRes = await Promise.race([aiPromise, timeoutPromise]);
+        finalBudget = finalizeAiCallUsage({
+          tenantId: "vejle-maegleren",
+          caseKey: profile.adresse,
+          reservedDkk: budgetCheck.reservedDkk,
+          usageMetadata: aiRes?.usageMetadata,
+        });
+        rawAssistantJsonText = aiRes?.text ?? null;
+      } else {
+        releaseInFlightLock(profile.adresse);
       }
-    } else {
-      releaseInFlightLock(profile.adresse);
+    }
+
+    if (rawAssistantJsonText) {
+      try {
+        const cleanJson = rawAssistantJsonText
+          .replace(/^```(?:json)?\s*/i, "")
+          .replace(/\s*```$/i, "")
+          .trim();
+        const parsed = JSON.parse(cleanJson);
+        if (typeof parsed.replyText === "string" && parsed.replyText.trim()) {
+          aiReplyText = parsed.replyText.trim();
+        }
+        if (Array.isArray(parsed.resolveFlagIds)) {
+          for (const fid of parsed.resolveFlagIds) {
+            if (typeof fid === "string" && profile.roedeFlag.some((f) => f.id === fid)) {
+              resolvedFlags.add(fid);
+            }
+          }
+        }
+        const validReminderIds = new Set([
+          "rem-tingbogsattest",
+          "rem-byggesag",
+          "rem-tilstand-el-energi",
+          ...profile.paamindelseDokumenter.map((d) => d.id),
+        ]);
+        if (Array.isArray(parsed.resolveReminderIds)) {
+          for (const rid of parsed.resolveReminderIds) {
+            if (typeof rid === "string" && validReminderIds.has(rid)) {
+              resolvedReminders.add(rid);
+            }
+          }
+        }
+        if (typeof parsed.addAfsnit11Clause === "string" && parsed.addAfsnit11Clause.trim().length > 10) {
+          const newCl = parsed.addAfsnit11Clause.trim();
+          if (!clauses.includes(newCl)) {
+            clauses.unshift(newCl);
+            actionsTaken.push("Opdaterede Afsnit 11-klausul");
+          }
+        }
+        if (
+          parsed.setRenovationLevel === "gennemrenoveret" ||
+          parsed.setRenovationLevel === "mellemrenoveret" ||
+          parsed.setRenovationLevel === "ikke_renoveret"
+        ) {
+          nextRenovationLevel = parsed.setRenovationLevel;
+        }
+        if (Array.isArray(parsed.actionsSummary)) {
+          for (const act of parsed.actionsSummary) {
+            if (typeof act === "string" && !actionsTaken.includes(act)) {
+              actionsTaken.push(act);
+            }
+          }
+        }
+      } catch {
+        aiReplyText = rawAssistantJsonText.slice(0, 600);
+      }
     }
 
     // Sikr at eksplicit ønske om Afsnit 11-klausul altid tilføjes, selv hvis AI kun skrev replyText
